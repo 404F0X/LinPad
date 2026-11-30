@@ -104,10 +104,10 @@ NSArray<NSString *> *CurrentAppGroups(void) {
 NSURL *ContainerURL(void) {
     NSString *appGroup = CurrentAppGroups().firstObject;
     NSURL *url = appGroup ? [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:appGroup] : nil;
-#if TARGET_OS_SIMULATOR
-    // Ad-hoc simulator builds can't carry the app-group entitlement.
+    // No usable app group: ad-hoc simulator builds can't carry the entitlement, and inside
+    // LiveContainer the guest's entitlements are not applied to the host process. Use the
+    // app's own (in LiveContainer: the guest's redirected) data container instead.
     if (url == nil)
         url = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
-#endif
     return url;
 }

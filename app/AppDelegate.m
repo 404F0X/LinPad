@@ -6,6 +6,7 @@
 //
 
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <sys/stat.h>
 #include <resolv.h>
 #include <arpa/inet.h>
@@ -307,7 +308,27 @@ static BOOL HasGetTaskAllow(void) {
     return result;
 }
 
+/// Whether this app runs as a guest inside a launcher such as LiveContainer: the process's
+/// main executable (dyld image 0) is then the host's, not this app's.
+BOOL HostedInAppLauncher(void) {
+    static BOOL hosted;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *image = _dyld_get_image_name(0);
+        NSString *executable = NSBundle.mainBundle.executablePath;
+        if (image == NULL || executable == nil)
+            return;
+        NSString *host = [NSString stringWithUTF8String:image].stringByResolvingSymlinksInPath;
+        hosted = ![host isEqualToString:executable.stringByResolvingSymlinksInPath];
+    });
+    return hosted;
+}
+
 static BOOL StikDebugInstalled(void) {
+    // A guest can't query URL schemes reliably (LiveContainer), and StikDebug attaches by
+    // pid, which is the host process the guest runs in: assume it is there and try.
+    if (HostedInAppLauncher())
+        return YES;
     return [UIApplication.sharedApplication canOpenURL:[NSURL URLWithString:@"stikdebug://"]];
 }
 
