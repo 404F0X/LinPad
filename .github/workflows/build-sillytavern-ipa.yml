@@ -9,9 +9,14 @@ on:
   push:
     branches: [sillytavern-runtime]
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish a GitHub Release and update the SideStore source"
+        type: boolean
+        default: true
 
 permissions:
-  contents: read
+  contents: write   # GitHub Release + sidestore-source branch
 
 concurrency:
   group: st-ipa-${{ github.ref }}
@@ -39,6 +44,11 @@ jobs:
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
 
+      - name: Runtime tests (launcher, extension seeding, project generator)
+        run: |
+          python3 -m pip install --break-system-packages -q openstep-parser || python3 -m pip install --user --break-system-packages -q openstep-parser
+          python3 -m unittest discover -s runtime/sillytavern -p 'test_*.py' -v
+
       - name: ARM64 CLI emulator + fakefsify
         run: |
           meson setup build-runtime -Dguest_arch=arm64 -Djit=enabled -Dvirtgpu=disabled --buildtype=release
@@ -49,7 +59,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: runtime/sillytavern/out/root.tar.gz
-          key: st-rootfs-${{ hashFiles('runtime/sillytavern/build-rootfs.sh', 'runtime/sillytavern/linpad-sillytavern') }}-v1
+          key: st-rootfs-${{ hashFiles('runtime/sillytavern/build-rootfs.sh', 'runtime/sillytavern/linpad-sillytavern', 'runtime/sillytavern/extensions.txt') }}-v2
 
       - name: Build runtime rootfs (Alpine 3.21 + Node.js/npm/git)
         if: steps.rootfs-cache.outputs.cache-hit != 'true'
@@ -120,6 +130,20 @@ jobs:
           (cd "$OUT" && shasum -a 256 "$(basename "$IPA")" > "$(basename "$IPA").sha256")
           ls -lh "$OUT"
           unzip -p "$IPA" 'Payload/*.app/Info.plist' | plutil -p - | grep -E "CFBundleIdentifier|CFBundleDisplayName|CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion"
+          { echo "APP_PATH=$APP"; echo "IPA_PATH=$IPA"; echo "OUT_DIR=$OUT"; } >> "$GITHUB_ENV"
+
+      - name: SideStore metadata
+        env:
+          SS_NAME: SillyTavern Runtime
+          SS_SUBTITLE: 本机运行的酒馆（SillyTavern 1.19.1 + Node.js）
+          SS_DESCRIPTION: >-
+            Runs SillyTavern 1.19.1 on Node.js inside LinPad's ARM64 Linux runtime and shows it
+            in a native web view. Bundled: 酒馆助手 (JS-Slash-Runner), 提示词模板, 记忆增强表格,
+            小白X. Tabs: 酒馆 / 日志 (server output incl. API requests, page console) / 终端 (shell).
+            Enable JIT with StikDebug for usable speed.
+        run: |
+          export SS_NOTES="Commit ${GITHUB_SHA::7}. Bundled extensions: $(grep -v '^#' runtime/sillytavern/extensions.txt | awk 'NF {printf "%s%s", sep, $1; sep=", "}')."
+          python3 .github/sidestore/write_metadata.py "$APP_PATH" "$IPA_PATH" "$OUT_DIR"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -128,9 +152,62 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+      - name: GitHub Release
+        if: github.event_name == 'push' || inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="st-runtime-v$APP_VERSION-b${{ github.run_number }}"
+          cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          SillyTavern Runtime $APP_VERSION, build ${{ github.run_number }} (\`${GITHUB_SHA::7}\`, branch \`$GITHUB_REF_NAME\`).
+
+          Install: add the SideStore source
+          \`https://raw.githubusercontent.com/$GITHUB_REPOSITORY/sidestore-source/apps.json\`
+          or sideload the .ipa with SideStore / AltStore / Sideloadly. Enable JIT with StikDebug.
+          NOTES
+          gh release create "$TAG" "$OUT_DIR"/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "SillyTavern Runtime $APP_VERSION (build ${{ github.run_number }})" \
+            --notes-file "$RUNNER_TEMP/notes.md" --latest=false
+
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: st-xcodebuild-log-${{ github.run_number }}
           path: ${{ runner.temp }}/xcodebuild.log
           retention-days: 7
+
+  sidestore-source:
+    name: Update SideStore source
+    needs: ipa
+    if: github.event_name == 'push' || inputs.release
+    runs-on: ubuntu-latest
+    # Shared with the other IPA workflows; the source is rebuilt from all releases.
+    concurrency:
+      group: sidestore-source
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/sidestore
+      - name: Rebuild apps.json from releases
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          remote="https://x-access-token:$GITHUB_TOKEN@github.com/$GITHUB_REPOSITORY.git"
+          if ! git clone -q --depth 1 --branch sidestore-source "$remote" site; then
+            git init -q -b sidestore-source site
+            git -C site remote add origin "$remote"
+          fi
+          python3 .github/sidestore/make_source.py "$GITHUB_REPOSITORY" site
+          cat > site/README.md <<EOF
+          # SideStore source
+
+          Add \`https://raw.githubusercontent.com/$GITHUB_REPOSITORY/sidestore-source/apps.json\` in SideStore › Sources.
+          Generated by the IPA workflows from this repository's releases; do not edit.
+          EOF
+          cd site
+          git add -A
+          if git diff --cached --quiet; then echo "source unchanged"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "SideStore source: $GITHUB_WORKFLOW #${{ github.run_number }}"
+          git push -q origin HEAD:sidestore-source

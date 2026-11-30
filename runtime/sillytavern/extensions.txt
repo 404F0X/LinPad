@@ -1,0 +1,10 @@
+# Third-party SillyTavern extensions bundled with the runtime.
+# Installed for all users under public/scripts/extensions/third-party/<name>,
+# as git checkouts of <branch> (so the extension manager can update them),
+# reset to the pinned <commit>.
+#
+# name                  branch  commit                                    repository
+JS-Slash-Runner         main    fed115be39bad0f033823c890dd4e9744f479783  https://github.com/N0VI028/JS-Slash-Runner.git
+ST-Prompt-Template      main    49bc7edb87fa41f2283d5eec31c91a73ce9338dd  https://github.com/zonde306/ST-Prompt-Template.git
+st-memory-enhancement   master  0ff940b4405534bbc2f0feb575851ed7f795da29  https://github.com/muyoou/st-memory-enhancement.git
+LittleWhiteBox          main    551c015fd9adc9fb80ccf06d98219b6d7c33a1e6  https://github.com/RT15548/LittleWhiteBox.git

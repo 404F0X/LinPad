@@ -8,6 +8,8 @@ st_state=${LINPAD_ST_STATE:-/root/.local/share/linpad-sillytavern}
 # SillyTavern release 1.19.1; install once, without a moving branch or automatic updates.
 st_revision=${LINPAD_ST_REVISION:-82b64a45c34facbc98ff4b9f33c067d3ccab6a17}
 st_repo=${LINPAD_ST_REPOSITORY:-https://github.com/SillyTavern/SillyTavern.git}
+# Bundled third-party extensions (runtime/sillytavern/extensions.txt).
+st_extensions=${LINPAD_ST_EXTENSIONS:-/usr/local/share/linpad-sillytavern/extensions.txt}
 
 for tool in node npm git sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || { echo "Missing runtime dependency: $tool" >&2; exit 1; }
@@ -53,6 +55,47 @@ if [ ! -d node_modules ] || [ "$installed" != "$fingerprint" ]; then
     fi
     printf '%s\n' "$fingerprint" > "$st_state/dependencies.sha256"
 fi
+
+# Each bundled extension is installed once. One the user removed later stays removed,
+# and a failed download (offline, GitHub unreachable) is retried on the next launch.
+seed_extensions() {
+    [ -f "$st_extensions" ] || return 0
+    third_party=$st_dir/public/scripts/extensions/third-party
+    seeded=$st_state/extensions.seeded
+    mkdir -p "$third_party"
+    touch "$seeded"
+    failed=0
+    while read -r name branch commit url; do
+        case $name in ''|'#'*) continue ;; esac
+        grep -qxF "$name" "$seeded" && continue
+        dest=$third_party/$name
+        if [ ! -e "$dest" ]; then
+            echo "Installing extension $name…"
+            tmp=$dest.installing
+            rm -rf "$tmp"
+            if git clone -q --depth 1 --single-branch --branch "$branch" "$url" "$tmp" &&
+                { [ "$(git -C "$tmp" rev-parse HEAD)" = "$commit" ] ||
+                  { git -C "$tmp" fetch -q --depth 1 origin "$commit" && git -C "$tmp" reset -q --hard "$commit"; }; }; then
+                mv "$tmp" "$dest"
+            else
+                rm -rf "$tmp"
+                echo "Could not install extension $name; retrying on the next launch." >&2
+                failed=1
+                continue
+            fi
+        fi
+        printf '%s\n' "$name" >> "$seeded"
+    done < "$st_extensions"
+    return $failed
+}
+
+if [ "${LINPAD_ST_PREPARE_ONLY:-0}" = 1 ]; then
+    # Image build: everything must be in place before the server ever runs.
+    seed_extensions
+    echo 'SillyTavern prepared.'
+    exit 0
+fi
+seed_extensions || true
 
 echo 'SillyTavern: http://127.0.0.1:8000/'
 # The native web view uses localhost. Keep the server local even if a user config

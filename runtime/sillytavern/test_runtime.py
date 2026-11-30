@@ -136,5 +136,50 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(subprocess.check_output(['git', '-C', str(self.install), 'rev-parse', 'HEAD'], text=True).strip(), revision)
 
 
+    def make_repo(self, name, files):
+        repo = self.root / name
+        repo.mkdir()
+        for args in [['init', '-q', '-b', 'main'], ['config', 'user.name', 'Runtime test'],
+                     ['config', 'user.email', 'runtime-test@localhost']]:
+            subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True)
+        for path, text in files.items():
+            (repo / path).write_text(text)
+        subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'Test source'], check=True)
+        return repo, subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+
+    def test_bundled_extensions_are_seeded_once(self):
+        self.existing()
+        remote, pinned = self.make_repo('extension', {'manifest.json': '{"display_name": "pinned"}\n'})
+        (remote / 'manifest.json').write_text('{"display_name": "newer"}\n')
+        subprocess.run(['git', '-C', str(remote), 'commit', '-qam', 'Newer'], check=True)
+        listing = self.root / 'extensions.txt'
+        listing.write_text('# comment\n\nhelper main %s %s\nbroken main %s %s\n'
+                           % (pinned, remote.as_uri(), pinned, (self.root / 'missing').as_uri()))
+        self.env['LINPAD_ST_EXTENSIONS'] = str(listing)
+        third_party = self.install / 'public/scripts/extensions/third-party'
+
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('pinned', (third_party / 'helper/manifest.json').read_text())
+        self.assertEqual(subprocess.check_output(['git', '-C', str(third_party / 'helper'), 'branch', '--show-current'],
+                                                 text=True).strip(), 'main')
+        self.assertFalse((third_party / 'broken').exists())
+        self.assertEqual((self.state / 'extensions.seeded').read_text(), 'helper\n')
+
+        shutil.rmtree(third_party / 'helper')  # removed by the user: stays removed
+        self.assertEqual(self.run_launcher().returncode, 0)
+        self.assertFalse((third_party / 'helper').exists())
+
+    def test_prepare_only_fails_on_missing_extension_and_skips_server(self):
+        self.existing()
+        listing = self.root / 'extensions.txt'
+        listing.write_text('broken main 0000000000000000000000000000000000000000 %s\n'
+                           % (self.root / 'missing').as_uri())
+        self.env.update(LINPAD_ST_EXTENSIONS=str(listing), LINPAD_ST_PREPARE_ONLY='1')
+        self.assertNotEqual(self.run_launcher().returncode, 0)
+        self.assertNotIn('node:', (self.root / 'calls').read_text())
+
+
 if __name__ == '__main__':
     unittest.main()

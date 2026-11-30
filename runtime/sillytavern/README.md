@@ -66,21 +66,56 @@ xcodebuild -project SillyTavernRuntime.xcodeproj -scheme SillyTavernRuntime \
 ## 首次启动
 
 App 沿用 LinPad 的 JIT 启用流程，Linux 内核就绪后自动执行
-`/usr/local/bin/linpad-sillytavern`。脚本首次下载固定版本 SillyTavern，安装生产依赖，
-然后启动 `127.0.0.1:8000`。网页服务就绪后，App 自动载入酒馆页面。
+`/usr/local/bin/linpad-sillytavern`，启动 `127.0.0.1:8000`，网页服务就绪后自动载入酒馆页面。
 
 固定版本为 SillyTavern 1.19.1：
 `82b64a45c34facbc98ff4b9f33c067d3ccab6a17`，要求 Node.js 20 或更新版本。
-脚本沿用上游忽略 npm 安装脚本的策略，不自动更新酒馆或覆盖已有安装。
-后续启动在依赖锁文件变化或依赖目录丢失时才重新安装 npm 包。
+CI 构建的镜像已预装这个版本、生产依赖（`npm ci --omit=dev --ignore-scripts`）和预编译的
+前端库（`data/_webpack`），首次启动不需要联网下载。用 `LINPAD_ST_PREINSTALL=0` 构建的
+镜像则在首次启动时下载安装。脚本不自动更新酒馆，也不覆盖已有安装。
 
-角色卡、聊天、配置和密钥保存在独立 App 的 Linux 文件系统内，默认安装目录为
-`/root/SillyTavern`。运行时使用内置网页使 App 在使用期间保持前台；切去 Safari
-或其他 App 后仍受 iPadOS 的后台暂停机制约束。
+### 预装扩展
 
-顶栏的 **Log** 查看启动输出，**Refresh** 重载页面或重试已退出的服务。
-**JIT** 沿用系统的启用入口；启动时启用成功后再启动的 Linux 进程可使用 JIT。
+`extensions.txt` 列出随镜像安装的第三方扩展（全局安装到
+`public/scripts/extensions/third-party/`，固定提交，保留 git 仓库以便在扩展管理里更新）：
+
+| 目录 | 扩展 |
+|---|---|
+| `JS-Slash-Runner` | 酒馆助手 |
+| `ST-Prompt-Template` | 提示词模板 |
+| `st-memory-enhancement` | 记忆增强表格 |
+| `LittleWhiteBox` | 小白X |
+
+每个扩展只自动安装一次：用户删掉的不会再装回来；下载失败的会在下次启动时重试。
+记录在 `/root/.local/share/linpad-sillytavern/extensions.seeded`。
+
+镜像构建会在模拟器里真正启动一次酒馆，检查首页、`lib.js` 和每个扩展的 `manifest.json`
+都能访问，失败则构建失败。
+
+### 界面
+
+顶栏分三页：
+
+- **酒馆**：酒馆网页（WKWebView，支持 Mac 上 Safari 的网页检查器调试）。
+- **日志**：服务端输出（酒馆默认 DEBUG 级别，每次发给模型 API 的请求体都会打印）和网页控制台
+  （包括酒馆助手脚本所在的 iframe）。可按 全部 / 服务端 / 网页 / 错误 过滤，支持搜索、拷贝、
+  分享和清空；「记录网页控制台」可关闭。
+- **终端**：同一个 Linux 系统里的交互式 shell（LinPad 的终端），可直接用 git、npm、node。
+
+右上角菜单里的「重启酒馆服务」会停止并重新启动 Node 进程。**JIT** 沿用系统的启用入口。
 模型调用通过酒馆连接配置的 API。
+
+## 安装与 SideStore
+
+CI 每次构建都会发布一个 GitHub Release（`st-runtime-v<版本>-b<构建号>`），并更新
+`sidestore-source` 分支上的 SideStore 源：
+
+```
+https://raw.githubusercontent.com/<owner>/<repo>/sidestore-source/apps.json
+```
+
+在 iPad 的 SideStore 里添加这个源，就能直接安装、更新，并由 SideStore 在设备上续签，
+不需要电脑（SideStore 本身首次安装和配对仍需一次电脑或 iloader）。
 
 ## 已完成的验证
 
