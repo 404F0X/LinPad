@@ -93,7 +93,8 @@ class LauncherTests(unittest.TestCase):
         (self.install / 'chats.json').write_text('keep my data\n')
 
     def run_launcher(self):
-        return subprocess.run(['sh', str(HERE / 'linpad-sillytavern')], env=self.env, capture_output=True, text=True)
+        return subprocess.run(['sh', str(HERE / 'linpad-sillytavern')], env=self.env, capture_output=True, text=True,
+                              errors='replace')
 
     def test_relaunch_skips_install_and_preserves_user_data(self):
         self.existing()
