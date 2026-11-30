@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+
+export PATH="${LINPAD_ST_BIN_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+export NODE_ENV=production
+st_dir=${LINPAD_ST_DIR:-/root/SillyTavern}
+st_state=${LINPAD_ST_STATE:-/root/.local/share/linpad-sillytavern}
+# SillyTavern release 1.19.1; install once, without a moving branch or automatic updates.
+st_revision=${LINPAD_ST_REVISION:-82b64a45c34facbc98ff4b9f33c067d3ccab6a17}
+st_repo=${LINPAD_ST_REPOSITORY:-https://github.com/SillyTavern/SillyTavern.git}
+
+for tool in node npm git sha256sum; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "Missing runtime dependency: $tool" >&2; exit 1; }
+done
+node -e 'if (Number(process.versions.node.split(".")[0]) < 20) { console.error("SillyTavern requires Node.js 20 or newer"); process.exit(1); }'
+mkdir -p "$st_state"
+
+if [ ! -f "$st_dir/server.js" ]; then
+    # Never replace an existing directory: it might contain the user's chats or a
+    # manual installation. An interrupted first install uses a separate staging path.
+    if [ -e "$st_dir" ]; then
+        echo "Existing directory is not a SillyTavern installation: $st_dir" >&2
+        exit 1
+    fi
+    staging=$st_dir.installing
+    mkdir -p "$(dirname "$st_dir")"
+    if [ -e "$staging" ]; then
+        [ -f "$staging/.linpad-install" ] && [ "$(cat "$staging/.linpad-install")" = "$st_repo" ] || {
+            echo "Unrecognized staging directory: $staging" >&2; exit 1;
+        }
+        echo 'Resuming SillyTavern download…'
+    else
+        git init -q "$staging"
+        git -C "$staging" remote add origin "$st_repo"
+        printf '%s\n' "$st_repo" > "$staging/.linpad-install"
+    fi
+    git -C "$staging" fetch --depth 1 origin "$st_revision"
+    git -C "$staging" checkout -q --detach FETCH_HEAD
+    mv "$staging" "$st_dir"
+fi
+
+cd "$st_dir"
+lock=package-lock.json
+[ -f "$lock" ] || lock=package.json
+fingerprint=$(sha256sum "$lock" | cut -d ' ' -f 1)
+installed=$(cat "$st_state/dependencies.sha256" 2>/dev/null || true)
+if [ ! -d node_modules ] || [ "$installed" != "$fingerprint" ]; then
+    echo 'Installing SillyTavern dependencies…'
+    if [ -f package-lock.json ]; then
+        npm ci --omit=dev --ignore-scripts --no-audit --no-fund --cache "$st_state/npm-cache"
+    else
+        npm install --omit=dev --ignore-scripts --no-audit --no-fund --cache "$st_state/npm-cache"
+    fi
+    printf '%s\n' "$fingerprint" > "$st_state/dependencies.sha256"
+fi
+
+echo 'SillyTavern: http://127.0.0.1:8000/'
+# The native web view uses localhost. Keep the server local even if a user config
+# previously enabled LAN access, and leave the user's config and data in place.
+node server.js --listen false --autorun false --port 8000

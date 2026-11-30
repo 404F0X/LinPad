@@ -1,0 +1,17 @@
+SillyTavern Runtime for iPad：第一版候选源码
+
+先看 runtime/sillytavern/README.md。
+此包包含 ARM64 Linux 执行层、原生网页入口、最小系统镜像制作脚本、
+酒馆启动脚本、独立 Xcode 工程和构建依赖源码。
+桌面 SwiftUI 包和 Linux GUI/GPU 工具链目录已从本下载包省去。
+
+App 直接显示本机 SillyTavern 网页，不启动 LinPad 桌面或 Linux 浏览器。
+先在 Apple Silicon Mac 按说明制作最小镜像，再用 Xcode 构建设备 App。
+下载包已经包含 deps/libapps 和 deps/libarchive，不需要执行 Git 子模块命令。
+
+已通过 7 项自动测试；实际酒馆通过宿主 Linux / Node.js 启动并返回 HTTP 200。
+Apple SDK 编译、ARM64 镜像制作和 iPadOS 17.6.1 真机运行仍待完成。
+本压缩包包含源码与构建脚本，不包含预编译 IPA 或系统镜像。
+
+SillyTavern-runtime.patch 基于 SOURCE-INFO.json 中记录的 LinPad main 提交。
+保留原项目 GPL 许可证和 iSH/iSH-ARM64 上游署名。

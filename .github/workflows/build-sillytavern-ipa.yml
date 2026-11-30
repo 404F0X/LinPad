@@ -1,0 +1,136 @@
+name: Build SillyTavern Runtime IPA
+
+# runtime/sillytavern/README.md, automated:
+#   1. ARM64 CLI emulator (meson) -> 2. minimal Alpine + Node.js rootfs -> 3. generate
+#   SillyTavernRuntime.xcodeproj -> 4. unsigned device build -> 5. ad-hoc signed IPA
+# for re-signing with SideStore / AltStore / Sideloadly.
+
+on:
+  push:
+    branches: [sillytavern-runtime]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: st-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+  ROOT_BUNDLE_IDENTIFIER: com.valentinneagu.ish
+  APP_VERSION: 0.1.0
+
+jobs:
+  ipa:
+    name: Build SillyTavern Runtime IPA
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Tools
+        run: |
+          xcodebuild -version
+          brew install llvm lld meson ninja libarchive pkg-config
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+      - name: ARM64 CLI emulator + fakefsify
+        run: |
+          meson setup build-runtime -Dguest_arch=arm64 -Djit=enabled -Dvirtgpu=disabled --buildtype=release
+          ninja -C build-runtime ish tools/fakefsify
+
+      - name: Restore runtime rootfs
+        id: rootfs-cache
+        uses: actions/cache@v4
+        with:
+          path: runtime/sillytavern/out/root.tar.gz
+          key: st-rootfs-${{ hashFiles('runtime/sillytavern/build-rootfs.sh', 'runtime/sillytavern/linpad-sillytavern') }}-v1
+
+      - name: Build runtime rootfs (Alpine 3.21 + Node.js/npm/git)
+        if: steps.rootfs-cache.outputs.cache-hit != 'true'
+        run: bash runtime/sillytavern/build-rootfs.sh
+
+      - name: Generate SillyTavernRuntime.xcodeproj
+        run: |
+          ls -lh runtime/sillytavern/out/root.tar.gz
+          python3 runtime/sillytavern/make-project.py
+          plutil -lint runtime/sillytavern/out/Info.plist
+
+      - name: xcodebuild (Release, unsigned)
+        run: |
+          LOG="$RUNNER_TEMP/xcodebuild.log"
+          status=0
+          xcodebuild -project SillyTavernRuntime.xcodeproj -scheme SillyTavernRuntime \
+            -configuration Release -destination generic/platform=iOS \
+            ROOT_BUNDLE_IDENTIFIER="$ROOT_BUNDLE_IDENTIFIER" \
+            MARKETING_VERSION="$APP_VERSION" CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= \
+            SYMROOT="$PWD/build-runtime-ios" build > "$LOG" 2>&1 || status=$?
+          tail -n 40 "$LOG"
+          if [ $status -ne 0 ]; then
+            echo "::group::errors"; grep -n -B3 -A15 -E "error:|Command PhaseScriptExecution failed" "$LOG" | head -400; echo "::endgroup::"
+            exit $status
+          fi
+
+      - name: Ad-hoc sign and package IPA
+        run: |
+          APP=$(find build-runtime-ios/Release-iphoneos -maxdepth 1 -name '*.app' | head -n1)
+          [ -d "$APP" ] || { echo "no .app in build-runtime-ios/Release-iphoneos"; ls -la build-runtime-ios/Release-iphoneos; exit 1; }
+          echo "app: $APP"
+          [ -s "$APP/root.tar.gz" ] || { echo "root.tar.gz missing from the app"; exit 1; }
+          BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw -o - "$APP/Info.plist")
+          GROUP="group.$BUNDLE_ID"
+          ENT="$RUNNER_TEMP/entitlements"; mkdir -p "$ENT"
+          cat > "$ENT/app.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>com.apple.developer.user-fonts</key>
+          	<array><string>app-usage</string></array>
+          	<key>com.apple.security.application-groups</key>
+          	<array><string>$GROUP</string></array>
+          	<key>get-task-allow</key>
+          	<true/>
+          </dict>
+          </plist>
+          PLIST
+          sed -e '/user-fonts/,/<\/array>/d' -e '/get-task-allow/,/<true\/>/d' "$ENT/app.plist" > "$ENT/extension.plist"
+          plutil -lint "$ENT/app.plist" "$ENT/extension.plist"
+
+          if [ -d "$APP/Frameworks" ]; then
+            find "$APP/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -exec codesign --force --sign - {} \;
+          fi
+          for ext in "$APP"/PlugIns/*.appex; do
+            [ -d "$ext" ] && codesign --force --sign - --entitlements "$ENT/extension.plist" --generate-entitlement-der "$ext"
+          done
+          codesign --force --sign - --entitlements "$ENT/app.plist" --generate-entitlement-der "$APP"
+          codesign -v --strict --deep "$APP"
+
+          OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT/stage/Payload"
+          ditto "$APP" "$OUT/stage/Payload/$(basename "$APP")"
+          IPA="$OUT/SillyTavern-Runtime-$APP_VERSION-${GITHUB_SHA::7}.ipa"
+          (cd "$OUT/stage" && zip -qry -X "$IPA" Payload)
+          rm -rf "$OUT/stage"
+          (cd "$OUT" && shasum -a 256 "$(basename "$IPA")" > "$(basename "$IPA").sha256")
+          ls -lh "$OUT"
+          unzip -p "$IPA" 'Payload/*.app/Info.plist' | plutil -p - | grep -E "CFBundleIdentifier|CFBundleDisplayName|CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SillyTavern-Runtime-IPA-${{ github.run_number }}
+          path: ${{ runner.temp }}/out/*
+          compression-level: 0
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: st-xcodebuild-log-${{ github.run_number }}
+          path: ${{ runner.temp }}/xcodebuild.log
+          retention-days: 7
