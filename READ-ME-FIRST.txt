@@ -1,0 +1,21 @@
+LinPad iPadOS 17.6.1 修复候选源码
+
+上游：https://github.com/fspecii/LinPad
+基于：v1.5.0 (48bafe3287a05bddcc61b7b1f41ec02b1705c56e)
+本地分支：fix/ipados-17.6.1-touch
+
+本压缩包包含主项目全部受版本控制的源码及本次六个文件的修改，
+以及已按固定版本获取的 deps/libapps 和 deps/libarchive 依赖源码。
+上游设置为 update=none 的可选 deps/linux 未包含；其固定版本见 SOURCE-INFO.json。
+
+先阅读 docs/ipados-17.6.1-touch.md，其中有修复机制、测试及编译步骤。
+当前状态：静态检查通过；Xcode 编译、自动化 UI 测试和 iPadOS 17.6.1 真机验证待执行。
+
+同目录附有 LinPad-ipados-17.6.1-touch.patch。
+如果希望保留 Git 工作流，可以克隆上游的 v1.5.0，再应用这个补丁：
+
+  git clone --branch v1.5.0 --depth 1 --recurse-submodules https://github.com/fspecii/LinPad.git
+  cd LinPad
+  git apply /你的路径/LinPad-ipados-17.6.1-touch.patch
+
+此 ZIP 是源码快照，不包含 .git 历史；需要 Git 命令的构建流程可使用上面的克隆方法。

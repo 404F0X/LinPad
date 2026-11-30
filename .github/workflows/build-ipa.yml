@@ -1,0 +1,163 @@
+name: Build IPA
+
+# Builds an unsigned (ad-hoc signed) LinPad IPA the same way release/publish.sh does,
+# for re-signing with SideStore / AltStore / Sideloadly / iloader.
+# The Linux system (rootfs) is reused from the upstream release: this branch only
+# changes the native app (docs/ipados-17.6.1-touch.md).
+
+on:
+  push:
+    branches: [main, ipados-17.6.1-ipa]
+  workflow_dispatch:
+    inputs:
+      virtgpu:
+        description: "GPU acceleration (Venus/MoltenVK)"
+        type: choice
+        options: [enabled, disabled]
+        default: enabled
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+  UPSTREAM_REPO: fspecii/LinPad
+  ROOTFS_TAG: v1.5.0
+  ROOTFS_NAME: linpad-rootfs-1.5.0.tar.gz
+  APP_VERSION: 1.5.0
+  BUNDLE_ID: com.valentinneagu.ish.arm64
+  MIN_OS: "17.0"
+
+jobs:
+  ipa:
+    name: Build LinPad IPA (iphoneos, arm64)
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Tools
+        run: |
+          xcodebuild -version
+          brew install llvm lld meson ninja pkg-config
+          python3 -m pip install --break-system-packages mako || python3 -m pip install --user --break-system-packages mako
+          python3 -c 'import mako; print("mako", mako.__version__)'
+          # Same PATH as release/publish.sh
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+      - name: Restore GPU libraries
+        if: (inputs.virtgpu || 'enabled') == 'enabled'
+        id: gpu-cache
+        uses: actions/cache@v4
+        with:
+          path: gpu/prefix-ios
+          key: gpu-prefix-ios-${{ runner.os }}-${{ hashFiles('gpu/build-third-party.sh', 'gpu/patches/**') }}-v1
+
+      - name: Build GPU libraries (virglrenderer + MoltenVK)
+        if: (inputs.virtgpu || 'enabled') == 'enabled' && steps.gpu-cache.outputs.cache-hit != 'true'
+        run: gpu/build-third-party.sh ios
+
+      - name: Restore upstream rootfs
+        id: rootfs-cache
+        uses: actions/cache@v4
+        with:
+          path: rootfs
+          key: rootfs-${{ env.ROOTFS_TAG }}-v1
+
+      - name: Download upstream rootfs (${{ env.ROOTFS_TAG }})
+        if: steps.rootfs-cache.outputs.cache-hit != 'true'
+        run: |
+          base="https://github.com/$UPSTREAM_REPO/releases/download/$ROOTFS_TAG"
+          mkdir -p rootfs
+          curl -fL --retry 3 -o "rootfs/$ROOTFS_NAME" "$base/$ROOTFS_NAME"
+          curl -fL --retry 3 -o "rootfs/$ROOTFS_NAME.sha256" "$base/$ROOTFS_NAME.sha256"
+          curl -fL --retry 3 -o rootfs/rootfs-manifest.json "$base/rootfs-manifest.json"
+          (cd rootfs && shasum -a 256 -c "$ROOTFS_NAME.sha256")
+
+      - name: Rootfs version stamp
+        run: |
+          v=$(python3 -c 'import json; print(json.load(open("rootfs/rootfs-manifest.json"))["version"])' 2>/dev/null || true)
+          [ -n "$v" ] || v=$(tar -xzOf "rootfs/$ROOTFS_NAME" ./usr/share/ish/rootfs-version | tr -d '[:space:]')
+          [ -n "$v" ] || { echo "cannot read the rootfs version stamp"; exit 1; }
+          echo "$v" > "rootfs/${ROOTFS_NAME%.tar.gz}.version"
+          echo "rootfs version $v, $(du -h "rootfs/$ROOTFS_NAME" | cut -f1)"
+
+      - name: xcodebuild (Release, native JIT, unsigned)
+        env:
+          VIRTGPU: ${{ inputs.virtgpu || 'enabled' }}
+        run: |
+          LOG="$RUNNER_TEMP/xcodebuild.log"
+          status=0
+          xcodebuild -project iSH.xcodeproj -target iSH-ARM64 -configuration Release -sdk iphoneos \
+            SYMROOT="$PWD/build-ios" IPHONEOS_DEPLOYMENT_TARGET="$MIN_OS" \
+            ISH_JIT_BUILD=enabled ISH_VIRTGPU="$VIRTGPU" \
+            MARKETING_VERSION="$APP_VERSION" CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= \
+            build > "$LOG" 2>&1 || status=$?
+          tail -n 40 "$LOG"
+          if [ $status -ne 0 ]; then
+            echo "::group::errors"; grep -n -B3 -A15 -E "error:|Command PhaseScriptExecution failed" "$LOG" | head -400; echo "::endgroup::"
+            exit $status
+          fi
+
+      - name: Embed rootfs, ad-hoc sign, package IPA
+        run: |
+          APP="build-ios/Release-iphoneos/iSH ARM64.app"
+          [ -d "$APP" ] || { echo "no app at $APP"; exit 1; }
+          ENT="$RUNNER_TEMP/entitlements"; mkdir -p "$ENT"
+          cat > "$ENT/app.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>com.apple.developer.user-fonts</key>
+          	<array><string>app-usage</string></array>
+          	<key>com.apple.security.application-groups</key>
+          	<array><string>group.$BUNDLE_ID</string></array>
+          	<key>get-task-allow</key>
+          	<true/>
+          </dict>
+          </plist>
+          PLIST
+          sed -e '/user-fonts/,/<\/array>/d' -e '/get-task-allow/,/<true\/>/d' "$ENT/app.plist" > "$ENT/extension.plist"
+          plutil -lint "$ENT/app.plist" "$ENT/extension.plist"
+
+          if [ -d "$APP/Frameworks" ]; then
+            find "$APP/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -exec codesign --force --sign - {} \;
+          fi
+          for ext in "$APP"/PlugIns/*.appex; do
+            [ -d "$ext" ] && codesign --force --sign - --entitlements "$ENT/extension.plist" --generate-entitlement-der "$ext"
+          done
+          release/embed-rootfs.sh "$APP" "rootfs/$ROOTFS_NAME"
+          codesign --force --sign - --entitlements "$ENT/app.plist" --generate-entitlement-der "$APP"
+          codesign -v --strict --deep "$APP"
+
+          OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT/stage/Payload"
+          ditto "$APP" "$OUT/stage/Payload/iSH ARM64.app"
+          IPA="$OUT/LinPad-$APP_VERSION-ipados17-touchfix-${GITHUB_SHA::7}.ipa"
+          (cd "$OUT/stage" && zip -qry -X "$IPA" Payload)
+          rm -rf "$OUT/stage"
+          (cd "$OUT" && shasum -a 256 "$(basename "$IPA")" > "$(basename "$IPA").sha256")
+          ls -lh "$OUT"
+          unzip -p "$IPA" 'Payload/*.app/Info.plist' | plutil -p - | grep -E "CFBundleIdentifier|CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LinPad-IPA-${{ github.run_number }}
+          path: ${{ runner.temp }}/out/*
+          compression-level: 0
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: xcodebuild-log-${{ github.run_number }}
+          path: ${{ runner.temp }}/xcodebuild.log
+          retention-days: 7

@@ -1,0 +1,421 @@
+diff --git a/.github/workflows/linpad-ci.yml b/.github/workflows/linpad-ci.yml
+index 04568a99c567352f2f2b7e7fb710ed6657ea45d7..ff4fd7ed44aad8c222148d41dbc598e6151e2d95 100644
+--- a/.github/workflows/linpad-ci.yml
++++ b/.github/workflows/linpad-ci.yml
+@@ -107,7 +107,7 @@ jobs:
+         run: python3 -m unittest discover -s release/tests -v
+ 
+   desktopkit:
+-    name: DesktopKit unit tests (iPad Simulator)
++    name: DesktopKit unit and touch tests (iPad Simulator)
+     runs-on: macos-26
+     timeout-minutes: 40
+     steps:
+@@ -141,11 +141,23 @@ jobs:
+             -derivedDataPath "$RUNNER_TEMP/dd" -resultBundlePath "$RUNNER_TEMP/DesktopKit.xcresult" \
+             CODE_SIGNING_ALLOWED=NO -quiet
+ 
++      - name: Desktop touch regression tests
++        working-directory: desktop/UXHarness
++        env:
++          SIM: ${{ steps.sim.outputs.udid }}
++        run: |
++          xcodebuild test -project DesktopUX.xcodeproj -scheme DesktopHarness -destination "id=$SIM" \
++            -only-testing:DesktopUITests/TouchRoutingUITests \
++            -derivedDataPath "$RUNNER_TEMP/touch-dd" -resultBundlePath "$RUNNER_TEMP/DesktopTouch.xcresult" \
++            CODE_SIGNING_ALLOWED=NO -quiet
++
+       - uses: actions/upload-artifact@v4
+         if: failure()
+         with:
+-          name: DesktopKit.xcresult
+-          path: ${{ runner.temp }}/DesktopKit.xcresult
++          name: DesktopKit-test-results
++          path: |
++            ${{ runner.temp }}/DesktopKit.xcresult
++            ${{ runner.temp }}/DesktopTouch.xcresult
+           retention-days: 7
+ 
+   emulator:
+diff --git a/desktop/DesktopKit/Sources/DesktopKit/Linux/LinuxGUIBridge.swift b/desktop/DesktopKit/Sources/DesktopKit/Linux/LinuxGUIBridge.swift
+index 23fc72e59511411ec1c159bcb54213e4c6903882..bc8c30b214ab99bc5b5965a3fa9d6f7d300e1d0c 100644
+--- a/desktop/DesktopKit/Sources/DesktopKit/Linux/LinuxGUIBridge.swift
++++ b/desktop/DesktopKit/Sources/DesktopKit/Linux/LinuxGUIBridge.swift
+@@ -79,6 +79,8 @@ final class LinuxGUIBridge {
+ 
+     private(set) var state = State.stopped
+     private(set) var applications: [LinuxDesktopEntry] = []
++    /// The desktop-wide popup host takes touches only while it holds an open popup.
++    var hasPopups = false
+ 
+     @ObservationIgnored weak var delegate: LinuxGUIBridgeDelegate?
+     @ObservationIgnored private let host: any LinuxGraphicsHost
+diff --git a/desktop/DesktopKit/Sources/DesktopKit/Linux/LinuxPopupLayer.swift b/desktop/DesktopKit/Sources/DesktopKit/Linux/LinuxPopupLayer.swift
+index a7afade335039ca76257d351b2cdde1d00ff8a31..a8f90fb9066728963ceaf394df36e87e35beef50 100644
+--- a/desktop/DesktopKit/Sources/DesktopKit/Linux/LinuxPopupLayer.swift
++++ b/desktop/DesktopKit/Sources/DesktopKit/Linux/LinuxPopupLayer.swift
+@@ -21,9 +21,31 @@ final class LinuxPopupLayer: UIView {
+         }
+         return nil
+     }
++
++    override func didAddSubview(_ subview: UIView) {
++        super.didAddSubview(subview)
++        bridge?.hasPopups = true
++    }
++
++    override func willRemoveSubview(_ subview: UIView) {
++        super.willRemoveSubview(subview)
++        bridge?.hasPopups = subviews.count > 1
++    }
++}
++
++/// SwiftUI's UIKit host can claim the whole desktop even when the transparent view's
++/// hitTest returns nil. Disable hit testing at the SwiftUI boundary while no popup is
++/// open, keeping the UIKit layer mounted so the bridge can attach future popups.
++struct LinuxPopupLayerHost: View {
++    let bridge: LinuxGUIBridge
++
++    var body: some View {
++        LinuxPopupLayerView(bridge: bridge)
++            .allowsHitTesting(bridge.hasPopups)
++    }
+ }
+ 
+-struct LinuxPopupLayerHost: UIViewRepresentable {
++private struct LinuxPopupLayerView: UIViewRepresentable {
+     let bridge: LinuxGUIBridge
+ 
+     func makeUIView(context: Context) -> LinuxPopupLayer {
+diff --git a/desktop/DesktopKit/Tests/DesktopKitTests/LinuxPopupLayerTests.swift b/desktop/DesktopKit/Tests/DesktopKitTests/LinuxPopupLayerTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..99c4b43a30d279f5565d07cf97ee61de17261231
+--- /dev/null
++++ b/desktop/DesktopKit/Tests/DesktopKitTests/LinuxPopupLayerTests.swift
+@@ -0,0 +1,107 @@
++import SwiftUI
++import UIKit
++import XCTest
++@testable import DesktopKit
++
++/// Exercise the SwiftUI/UIViewRepresentable boundary: testing LinuxPopupLayer.hitTest
++/// alone misses a hosting view that intercepts touches after the layer returns nil.
++@MainActor
++final class LinuxPopupLayerTests: XCTestCase {
++    private struct Underlay: UIViewRepresentable {
++        let button: UIButton
++
++        func makeUIView(context: Context) -> UIButton { button }
++        func updateUIView(_ uiView: UIButton, context: Context) {}
++    }
++
++    private func makeHost() -> (LinuxGUIBridge, UIWindow, UIButton) {
++        let bridge = LinuxGUIBridge(host: PopupTestHost())
++        let button = UIButton(type: .system)
++        button.setTitle("Underlying desktop control", for: .normal)
++        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
++        window.rootViewController = UIHostingController(rootView:
++            ZStack {
++                Underlay(button: button)
++                LinuxPopupLayerHost(bridge: bridge)
++            }.ignoresSafeArea()
++        )
++        window.makeKeyAndVisible()
++        settle(window)
++        return (bridge, window, button)
++    }
++
++    private func settle(_ window: UIWindow) {
++        window.layoutIfNeeded()
++        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
++        window.layoutIfNeeded()
++    }
++
++    private func hit(_ window: UIWindow, in view: UIView, at point: CGPoint) -> UIView? {
++        window.hitTest(view.convert(point, to: window), with: nil)
++    }
++
++    func testEmptyHostedPopupLayerPassesTouchesToDesktop() throws {
++        let (bridge, window, button) = makeHost()
++        defer { window.isHidden = true }
++        let layer = try XCTUnwrap(bridge.popupLayer)
++        XCTAssertFalse(bridge.hasPopups)
++        XCTAssertTrue(layer.subviews.isEmpty)
++        XCTAssertTrue(hit(window, in: button, at: CGPoint(x: button.bounds.midX, y: button.bounds.midY)) === button)
++    }
++
++    func testPopupReceivesTouchesAndLastRemovalRestoresDesktop() throws {
++        let (bridge, window, button) = makeHost()
++        defer { window.isHidden = true }
++        let layer = try XCTUnwrap(bridge.popupLayer)
++        let first = UIView(frame: CGRect(x: 20, y: 20, width: 80, height: 60))
++        let second = UIView(frame: CGRect(x: 120, y: 20, width: 80, height: 60))
++        layer.addSubview(first)
++        layer.addSubview(second)
++        settle(window)
++        XCTAssertTrue(bridge.hasPopups)
++        XCTAssertTrue(hit(window, in: first, at: CGPoint(x: 10, y: 10)) === first)
++
++        first.removeFromSuperview()
++        settle(window)
++        XCTAssertTrue(bridge.hasPopups, "a submenu is still open")
++        XCTAssertTrue(hit(window, in: second, at: CGPoint(x: 10, y: 10)) === second)
++
++        second.removeFromSuperview()
++        settle(window)
++        XCTAssertFalse(bridge.hasPopups)
++        XCTAssertTrue(hit(window, in: button, at: CGPoint(x: button.bounds.midX, y: button.bounds.midY)) === button)
++    }
++
++    func testPopupCanReopenAfterHostStopsHitTesting() throws {
++        let (bridge, window, button) = makeHost()
++        defer { window.isHidden = true }
++        let layer = try XCTUnwrap(bridge.popupLayer)
++        for _ in 0..<2 {
++            let popup = UIView(frame: CGRect(x: 20, y: 20, width: 80, height: 60))
++            layer.addSubview(popup)
++            settle(window)
++            XCTAssertTrue(bridge.popupLayer === layer, "the bridge's popup container stays mounted")
++            XCTAssertTrue(bridge.hasPopups)
++            XCTAssertTrue(hit(window, in: popup, at: CGPoint(x: 10, y: 10)) === popup)
++            popup.removeFromSuperview()
++            settle(window)
++            XCTAssertFalse(bridge.hasPopups)
++            XCTAssertTrue(hit(window, in: button, at: CGPoint(x: button.bounds.midX, y: button.bounds.midY)) === button)
++        }
++    }
++}
++
++@MainActor
++private final class PopupTestHost: LinuxGraphicsHost {
++    let hostName = "popup-test"
++    let homeDirectory = "/root"
++    var guestRootURL: URL? { nil }
++
++    func run(_ command: String, cwd: String?, stdin: Data?) async -> CommandResult {
++        CommandResult(stdout: "")
++    }
++
++    func stream(_ command: String, cwd: String?, onOutput: @escaping @MainActor (String) -> Void) async -> Int32 { 0 }
++
++    func makeTerminalViewController(command: String?, cwd: String?) -> UIViewController { UIViewController() }
++}
+diff --git a/desktop/UXHarness/UITests/DockTapUITests.swift b/desktop/UXHarness/UITests/DockTapUITests.swift
+index 5396da73a932bb846d94d97e4bb44af9a224abe1..c718a6a55700d0a222bc439aa458376de83ca898 100644
+--- a/desktop/UXHarness/UITests/DockTapUITests.swift
++++ b/desktop/UXHarness/UITests/DockTapUITests.swift
+@@ -105,3 +105,99 @@ final class DockTapUITests: XCTestCase {
+         waitFor("tap restores it") { isShown(window("files")) }
+     }
+ }
++
++/// Keep the graphics bridge active even on an empty workspace. A MockLinuxHost without
++/// graphics never mounts LinuxPopupLayerHost and cannot reproduce the blocked desktop.
++@MainActor
++final class TouchRoutingUITests: XCTestCase {
++    private var app: XCUIApplication!
++
++    override func setUp() async throws {
++        continueAfterFailure = false
++        XCUIDevice.shared.orientation = .landscapeLeft
++        app = XCUIApplication()
++        app.launchArguments = ["-desktop.resetSession", "YES", "-desktop.autostart", "", "-desktop.style", "ish",
++                               "-desktop.tiling", "", "-desktop.onboarded", "YES", "-wallhaven.mock", "YES",
++                               "-desktop.wallpaper", "", "-desktop.colorTheme", "", "-desktop.themeAppearance", "",
++                               "-desktop.styling", "", "-desktop.resetIcons", "YES", "-desktop.resetWidgets", "YES",
++                               "-desktop.icons.visible", "YES", "-desktop.fakeLinuxWindow", "firefox"]
++        app.launch()
++        XCTAssertTrue(app.buttons["desktop.panel.applications"].waitForExistence(timeout: 10))
++        XCTAssertTrue(element("window:linux:firefox").waitForExistence(timeout: 15))
++        waitFor("boot splash has closed") { !element("desktop.bootSplash").exists }
++        app.buttons["desktop.workspace.2"].tap()
++        waitFor("empty workspace selected") { app.buttons["desktop.workspace.2"].isSelected }
++    }
++
++    private func element(_ id: String) -> XCUIElement {
++        app.descendants(matching: .any)[id].firstMatch
++    }
++
++    private func waitFor(_ description: String, _ condition: () -> Bool) {
++        let deadline = Date().addingTimeInterval(5)
++        while !condition() && Date() < deadline {
++            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
++        }
++        XCTAssertTrue(condition(), description)
++    }
++
++    @discardableResult
++    private func openFilesByTouch() -> XCUIElement {
++        let icon = element("desktop.icon.Files")
++        XCTAssertTrue(icon.waitForExistence(timeout: 5))
++        icon.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
++        let files = element("window:files")
++        XCTAssertTrue(files.waitForExistence(timeout: 5), "a desktop icon receives the tap")
++        return files
++    }
++
++    func testDesktopTapAndWindowCloseWithGraphicsBridgeActive() {
++        let files = openFilesByTouch()
++        let close = files.descendants(matching: .any)["desktop.window.close"].firstMatch
++        XCTAssertTrue(close.waitForExistence(timeout: 5))
++        close.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
++        waitFor("the close button receives the touch") { !files.exists }
++    }
++
++    func testLongPressOnDesktopIconOpensContextMenu() {
++        let icon = element("desktop.icon.Files")
++        XCTAssertTrue(icon.waitForExistence(timeout: 5))
++        icon.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).press(forDuration: 1.2)
++        let open = app.buttons["Open"].firstMatch
++        XCTAssertTrue(open.waitForExistence(timeout: 5), "long press reaches the icon's context menu")
++        open.tap()
++        XCTAssertTrue(element("window:files").waitForExistence(timeout: 5))
++    }
++
++    func testLongPressOnEmptyDesktopOpensNativeContextMenu() {
++        let surface = element("desktop.surface")
++        XCTAssertTrue(surface.waitForExistence(timeout: 5))
++        surface.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.65)).press(forDuration: 1.2)
++        let terminal = app.buttons["Open Terminal"].firstMatch
++        XCTAssertTrue(terminal.waitForExistence(timeout: 5), "long press reaches the desktop's UIKit menu")
++        terminal.tap()
++        XCTAssertTrue(element("window:terminal").waitForExistence(timeout: 5))
++    }
++
++    func testDoubleTapOnWindowTitleBarMaximizes() {
++        let files = openFilesByTouch()
++        let titleBar = files.descendants(matching: .any)["desktop.window.titlebar"].firstMatch
++        XCTAssertTrue(titleBar.waitForExistence(timeout: 5))
++        titleBar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleTap()
++        waitFor("double tap maximizes the window") {
++            (files.value as? String ?? "").contains("maximized")
++        }
++    }
++
++    func testOverviewWorkspaceAndBackgroundReceiveTaps() {
++        app.buttons["desktop.panel.overview"].tap()
++        let overview = element("desktop.overview")
++        XCTAssertTrue(overview.waitForExistence(timeout: 5))
++        let workspace = element("desktop.overview.workspace.3")
++        XCTAssertTrue(workspace.waitForExistence(timeout: 5))
++        workspace.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
++        waitFor("the workspace thumbnail receives the tap") { app.buttons["desktop.workspace.3"].isSelected }
++        app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.8)).tap()
++        waitFor("tapping the overview background closes it") { !overview.exists }
++    }
++}
+diff --git a/docs/ipados-17.6.1-touch.md b/docs/ipados-17.6.1-touch.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..4201a64191c8eaec9261531cea00b51b6cae0705
+--- /dev/null
++++ b/docs/ipados-17.6.1-touch.md
+@@ -0,0 +1,109 @@
++# iPadOS 17.6.1 desktop touch fix
++
++## Source and diagnosis
++
++Repository: https://github.com/fspecii/LinPad
++
++This branch, `fix/ipados-17.6.1-touch`, starts at the published `v1.5.0` tag
++(`48bafe3`). The cloned upstream `main` is retained as `main` and `origin/main`.
++
++The reported symptom is that the top panel works while the desktop, icons, windows
++and overview ignore taps, double taps and long presses on iPadOS 17.6.1.
++
++In v1.5.0, `DesktopRootView.desktopArea` puts `LinuxPopupLayerHost` above both
++`DesktopSurface` and `WindowLayer`. The top panel is outside that stack. The
++popup host is a full-area `UIViewRepresentable` that is always hit-testable;
++`LinuxPopupLayer.hitTest` returns nil outside its popup subviews. Older SwiftUI
++hosting views can still intercept the touch at the representable boundary. This
++layer structure explains the boundary between the working panel and blocked desktop.
++
++Upstream addressed this same hosting problem for iPadOS 16 in
++[8f0af42](https://github.com/fspecii/LinPad/commit/8f0af42cbe718b99ab0ae5b23e2ee9fe8001aa89).
++That change is present on main and absent from v1.5.0. This branch backports the
++same hit-testing gate using v1.5.0's native Observation support. Applying this
++diagnosis to the reported iPadOS 17.6.1 device is an inference from the symptom
++and source; confirmation requires testing the rebuilt app on that device.
++
++## Change
++
++- `LinuxGUIBridge.hasPopups` records whether the popup container has children.
++- Adding a popup enables the SwiftUI host's hit testing. Removing the last popup
++  disables it; removing one of several popups leaves it enabled.
++- The empty popup layer stays mounted, so the bridge can attach the next menu.
++  With hit testing disabled, taps reach desktop icons, windows and the overview.
++
++The minimum OS stays at iPadOS 17.0, as in the v1.5.0 release.
++
++## Regression tests
++
++`LinuxPopupLayerTests` contains three tests that mount the real SwiftUI popup
++host over a UIKit control. They check the empty host, active popup hit testing,
++multiple popup removal, and reopening after the host stops taking touches.
++Checking only the popup UIView's `hitTest` would miss the hosting-boundary bug.
++
++`TouchRoutingUITests`, in the existing `DockTapUITests.swift` test source, contains
++five tests. Each starts the graphics-capable harness with a fake Linux window,
++then switches to an empty workspace using the top panel. They exercise:
++
++1. Tapping a desktop icon and closing the opened window.
++2. Long-pressing an icon and opening it from its context menu.
++3. Long-pressing the empty desktop and choosing Open Terminal.
++4. Double-tapping a window title bar to maximize it.
++5. Tapping overview workspace thumbnails and the background to close overview.
++
++The graphics-capable harness matters: the plain mock host does not mount the
++Linux popup layer and would miss this failure.
++
++The existing CI desktop job now runs these touch tests after the DesktopKit unit
++tests and retains both result bundles on failure. CI uses its available iPad
++runtime; exact 17.6.1 verification remains a device check.
++
++## Run on a Mac
++
++Use Xcode with an installed iPad simulator. An iPadOS 17.x runtime exercises the
++older SwiftUI implementation; use the physical iPad for exact 17.6.1 verification.
++List installed simulators and set their identifier locally:
++
++```sh
++xcrun simctl list devices available
++export LINPAD_SIMULATOR='<iPad simulator identifier>'
++```
++
++From `desktop/DesktopKit`, run the hosted-view regression tests:
++
++```sh
++xcodebuild test -scheme DesktopKit \
++  -destination "platform=iOS Simulator,id=$LINPAD_SIMULATOR" \
++  -only-testing:DesktopKitTests/LinuxPopupLayerTests \
++  CODE_SIGNING_ALLOWED=NO
++```
++
++From the repository root, run the five touch regression tests. The committed
++harness project already includes their source file:
++
++```sh
++xcodebuild test \
++  -project desktop/UXHarness/DesktopUX.xcodeproj \
++  -scheme DesktopHarness \
++  -destination "platform=iOS Simulator,id=$LINPAD_SIMULATOR" \
++  -only-testing:DesktopUITests/TouchRoutingUITests \
++  CODE_SIGNING_ALLOWED=NO
++```
++
++Build the device app using [INSTALL-DEVICE.md](../release/INSTALL-DEVICE.md).
++Its build command accepts your own development team on the command line. This
++patch changes the native app; installing a Linux rootfs update alone will not
++apply it. The existing Linux image can be reused.
++
++On the iPad running 17.6.1, check the five interactions above, then open a Linux
++app's menu, interact with it, dismiss it, and repeat a desktop tap. Repeat after
++rotating the device and returning from the background. Record the app build,
++OS version and which interaction fails if the symptom remains.
++
++## Validation status in this workspace
++
++- Four changed/added Swift files passed tree-sitter Swift syntax parsing.
++- `git diff --check` passed.
++- XCTest execution, Apple SDK type checking and an IPA build are pending: this
++  workspace runs Linux and has no Xcode or iPad simulator.
++- Exact-device confirmation on iPadOS 17.6.1 is pending.
